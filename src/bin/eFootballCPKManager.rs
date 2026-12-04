@@ -95,6 +95,8 @@ struct CpkToolApp {
     rows_dirty: bool,
 
     dialog_modal: Option<(String, String)>,
+    about_open: bool,
+    recent_items: Vec<PathBuf>,
     events: Arc<Mutex<Vec<WorkerEvent>>>,
 }
 
@@ -122,9 +124,48 @@ impl Default for CpkToolApp {
             cached_rows: Vec::new(),
             rows_dirty: false,
             dialog_modal: None,
+            about_open: false,
+            recent_items: load_recent_items(),
             events: Arc::new(Mutex::new(Vec::new())),
         }
     }
+}
+
+fn recent_file_path() -> Option<PathBuf> {
+    std::env::var_os("APPDATA")
+        .map(PathBuf::from)
+        .map(|d| d.join("eFootballCPKManager").join("recent.txt"))
+}
+
+fn load_recent_items() -> Vec<PathBuf> {
+    let Some(path) = recent_file_path() else {
+        return Vec::new();
+    };
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    text.lines()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .filter(|p| p.exists())
+        .take(10)
+        .collect()
+}
+
+fn save_recent_items(items: &[PathBuf]) {
+    let Some(path) = recent_file_path() else {
+        return;
+    };
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let body: String = items
+        .iter()
+        .map(|p| p.to_string_lossy().into_owned())
+        .collect::<Vec<_>>()
+        .join("\n");
+    let _ = std::fs::write(path, body);
 }
 
 fn fmt_num(n: u64) -> String {
@@ -421,7 +462,8 @@ impl CpkToolApp {
                         "CPK File : {}",
                         path.to_string_lossy().replace('\\', "/")
                     );
-                    self.cpk_path = Some(path);
+                    self.cpk_path = Some(path.clone());
+                    self.record_recent(&path);
                     self.folder_path = None;
                     self.entries = entries;
                     self.build_items.clear();
@@ -440,7 +482,8 @@ impl CpkToolApp {
                         "Base Directory : {}",
                         path.to_string_lossy().replace('\\', "/")
                     );
-                    self.folder_path = Some(path);
+                    self.folder_path = Some(path.clone());
+                    self.record_recent(&path);
                     self.cpk_path = None;
                     self.entries.clear();
                     self.build_items = items;
@@ -649,6 +692,57 @@ impl CpkToolApp {
         }
         s
     }
+
+    fn record_recent(&mut self, path: &Path) {
+        let canon = path.to_path_buf();
+        self.recent_items.retain(|p| p != &canon);
+        self.recent_items.insert(0, canon);
+        self.recent_items.truncate(10);
+        save_recent_items(&self.recent_items);
+    }
+
+    fn open_cpk_dialog(&mut self, ctx: &egui::Context) {
+        if let Some(p) = rfd::FileDialog::new()
+            .set_title("Open CPK Archive")
+            .add_filter("CPK Archives", &["cpk"])
+            .pick_file()
+        {
+            self.start_load_cpk(p, ctx.clone());
+        }
+    }
+
+    fn open_folder_dialog(&mut self, ctx: &egui::Context) {
+        if let Some(p) = rfd::FileDialog::new()
+            .set_title("Select Base Folder to Pack into CPK")
+            .pick_folder()
+        {
+            self.start_load_folder(p, ctx.clone());
+        }
+    }
+
+    fn extract_selected(&mut self, ctx: &egui::Context) {
+        let idxs: Vec<usize> = self.selected.iter().copied().collect();
+        if !idxs.is_empty() {
+            self.start_extract(Some(idxs), false, ctx.clone());
+        }
+    }
+
+    fn extract_all(&mut self, ctx: &egui::Context) {
+        let target = if self.filter_text.trim().is_empty() {
+            None
+        } else {
+            Some(self.cached_rows.iter().map(|r| r.idx).collect())
+        };
+        self.start_extract(target, true, ctx.clone());
+    }
+}
+
+fn menu_shortcut_button(ui: &mut egui::Ui, enabled: bool, label: &str, shortcut: &str) -> bool {
+    ui.add_enabled(
+        enabled,
+        egui::Button::new(label).shortcut_text(shortcut),
+    )
+    .clicked()
 }
 
 impl eframe::App for CpkToolApp {
@@ -686,6 +780,118 @@ impl eframe::App for CpkToolApp {
             }
         }
 
+        let in_cpk = self.mode == AppMode::Cpk && !self.entries.is_empty() && !self.busy;
+        let in_dir = self.mode == AppMode::Folder && !self.build_items.is_empty() && !self.busy;
+        let has_sel = in_cpk && !self.selected.is_empty();
+
+        // Keyboard shortcuts when no modal is open
+        if !self.busy && self.dialog_modal.is_none() && !self.about_open {
+            let (open_cpk_k, open_dir_k, ext_sel_k, ext_all_k, build_k) = ctx.input(|i| {
+                let ctrl = i.modifiers.ctrl || i.modifiers.command;
+                let shift = i.modifiers.shift;
+                (
+                    ctrl && !shift && i.key_pressed(egui::Key::O),
+                    ctrl && shift && i.key_pressed(egui::Key::O),
+                    ctrl && !shift && i.key_pressed(egui::Key::E),
+                    ctrl && shift && i.key_pressed(egui::Key::E),
+                    ctrl && !shift && i.key_pressed(egui::Key::B),
+                )
+            });
+            if open_cpk_k {
+                self.open_cpk_dialog(ctx);
+            } else if open_dir_k {
+                self.open_folder_dialog(ctx);
+            } else if ext_sel_k && has_sel {
+                self.extract_selected(ctx);
+            } else if ext_all_k && in_cpk {
+                self.extract_all(ctx);
+            } else if build_k && in_dir {
+                self.start_build(ctx.clone());
+            }
+        }
+
+        // Menu bar
+        let mut recent_to_open: Option<PathBuf> = None;
+        let mut clear_recent = false;
+        egui::TopBottomPanel::top("menu_bar").show(ctx, |ui| {
+            egui::menu::bar(ui, |ui| {
+                ui.menu_button("File", |ui| {
+                    ui.set_min_width(230.0);
+                    if menu_shortcut_button(ui, !self.busy, "Open CPK...", "Ctrl+O") {
+                        ui.close_menu();
+                        self.open_cpk_dialog(ctx);
+                    }
+                    if menu_shortcut_button(ui, !self.busy, "Open Folder to Pack...", "Ctrl+Shift+O") {
+                        ui.close_menu();
+                        self.open_folder_dialog(ctx);
+                    }
+                    ui.separator();
+                    if menu_shortcut_button(ui, has_sel, "Extract Selected...", "Ctrl+E") {
+                        ui.close_menu();
+                        self.extract_selected(ctx);
+                    }
+                    if menu_shortcut_button(ui, in_cpk, "Extract All...", "Ctrl+Shift+E") {
+                        ui.close_menu();
+                        self.extract_all(ctx);
+                    }
+                    if menu_shortcut_button(ui, in_dir, "Build CPK...", "Ctrl+B") {
+                        ui.close_menu();
+                        self.start_build(ctx.clone());
+                    }
+                    ui.separator();
+                    ui.menu_button("Recent Files", |ui| {
+                        ui.set_min_width(260.0);
+                        if self.recent_items.is_empty() {
+                            ui.add_enabled(false, egui::Button::new("(Empty)"));
+                        } else {
+                            for p in &self.recent_items {
+                                let label = p.to_string_lossy().replace('\\', "/");
+                                if ui.add_enabled(!self.busy, egui::Button::new(label)).clicked() {
+                                    recent_to_open = Some(p.clone());
+                                    ui.close_menu();
+                                }
+                            }
+                            ui.separator();
+                            if ui.button("Clear Recent").clicked() {
+                                clear_recent = true;
+                                ui.close_menu();
+                            }
+                        }
+                    });
+                    ui.separator();
+                    if menu_shortcut_button(ui, true, "Exit", "Alt+F4") {
+                        ui.close_menu();
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    }
+                });
+
+                ui.menu_button("Help", |ui| {
+                    ui.set_min_width(140.0);
+                    if ui.button("About...").clicked() {
+                        ui.close_menu();
+                        self.about_open = true;
+                    }
+                });
+            });
+        });
+
+        if clear_recent {
+            self.recent_items.clear();
+            save_recent_items(&self.recent_items);
+        }
+        if let Some(p) = recent_to_open {
+            if p.is_file() {
+                self.start_load_cpk(p, ctx.clone());
+            } else if p.is_dir() {
+                self.start_load_folder(p, ctx.clone());
+            } else {
+                self.dialog_modal = Some((
+                    "Path Not Found".to_string(),
+                    format!("No longer exists:\n{}", p.display()),
+                ));
+            }
+        }
+
         // Top toolbar
         egui::TopBottomPanel::top("top_bar").show(ctx, |ui| {
             ui.add_space(4.0);
@@ -700,24 +906,13 @@ impl eframe::App for CpkToolApp {
                     .add_enabled(!self.busy, egui::Button::new("Open CPK..."))
                     .clicked()
                 {
-                    if let Some(p) = rfd::FileDialog::new()
-                        .set_title("Open CPK Archive")
-                        .add_filter("CPK Archives", &["cpk"])
-                        .pick_file()
-                    {
-                        self.start_load_cpk(p, ctx.clone());
-                    }
+                    self.open_cpk_dialog(ctx);
                 }
                 if ui
                     .add_enabled(!self.busy, egui::Button::new("Open Folder..."))
                     .clicked()
                 {
-                    if let Some(p) = rfd::FileDialog::new()
-                        .set_title("Select Base Folder to Pack into CPK")
-                        .pick_folder()
-                    {
-                        self.start_load_folder(p, ctx.clone());
-                    }
+                    self.open_folder_dialog(ctx);
                 }
                 ui.separator();
                 ui.label("Filter");
@@ -1067,6 +1262,118 @@ impl eframe::App for CpkToolApp {
             });
             if !open || enter_or_esc {
                 self.dialog_modal = None;
+            }
+        }
+
+        // About modal dialog
+        if self.about_open {
+            let enter_or_esc = ctx.input(|i| {
+                i.key_pressed(egui::Key::Escape) || i.key_pressed(egui::Key::Enter)
+            });
+
+            egui::Area::new(egui::Id::new("about_backdrop"))
+                .order(egui::Order::Middle)
+                .fixed_pos(egui::Pos2::ZERO)
+                .interactable(true)
+                .show(ctx, |ui| {
+                    let screen = ctx.screen_rect();
+                    ui.allocate_rect(screen, egui::Sense::click());
+                    ui.painter().rect_filled(
+                        screen,
+                        0.0,
+                        egui::Color32::from_rgba_unmultiplied(0, 0, 0, 85),
+                    );
+                });
+
+            let mut open = true;
+            egui::Window::new(
+                egui::RichText::new("About eFootball CPK Manager")
+                    .strong()
+                    .color(egui::Color32::from_rgb(240, 240, 240)),
+            )
+            .order(egui::Order::Foreground)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .frame(
+                egui::Frame::window(&ctx.style())
+                    .inner_margin(egui::Margin::same(18.0))
+                    .rounding(6.0)
+                    .fill(egui::Color32::from_rgb(37, 37, 38))
+                    .stroke(egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(72, 72, 78))),
+            )
+            .open(&mut open)
+            .show(ctx, |ui| {
+                ui.set_width(430.0);
+                ui.label(
+                    egui::RichText::new(format!(
+                        "eFootball CPK Manager v{}",
+                        env!("CARGO_PKG_VERSION")
+                    ))
+                    .size(16.0)
+                    .strong()
+                    .color(egui::Color32::WHITE),
+                );
+                ui.add_space(4.0);
+                ui.label(
+                    egui::RichText::new(
+                        "Standalone CriWare CPK browser, unpacker, and builder for eFootball with automatic SHA-256 filename restoration.",
+                    )
+                    .size(13.0)
+                    .color(egui::Color32::from_rgb(220, 220, 220)),
+                );
+                ui.add_space(10.0);
+                ui.label(
+                    egui::RichText::new("Made by Welson Liong")
+                        .size(13.0)
+                        .strong()
+                        .color(egui::Color32::from_rgb(235, 235, 235)),
+                );
+                ui.label(
+                    egui::RichText::new("Licensed under GNU GPL v3.0")
+                        .size(12.0)
+                        .color(egui::Color32::from_rgb(190, 190, 190)),
+                );
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    ui.label("GitHub:");
+                    ui.hyperlink_to(
+                        "WelsonLiong/eFootball-CPK-Manager",
+                        "https://github.com/WelsonLiong/eFootball-CPK-Manager",
+                    );
+                });
+                ui.add_space(10.0);
+                ui.label(
+                    egui::RichText::new(
+                        "If this program helped you, you can support me here:",
+                    )
+                    .size(13.0)
+                    .color(egui::Color32::from_rgb(230, 230, 230)),
+                );
+                ui.hyperlink_to(
+                    "https://ko-fi.com/welsonliong",
+                    "https://ko-fi.com/welsonliong",
+                );
+                ui.add_space(14.0);
+                ui.separator();
+                ui.add_space(8.0);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui
+                        .add_sized(
+                            [88.0, 26.0],
+                            egui::Button::new(
+                                egui::RichText::new("OK")
+                                    .color(egui::Color32::from_rgb(240, 240, 240)),
+                            ),
+                        )
+                        .clicked()
+                    {
+                        self.about_open = false;
+                    }
+                });
+            });
+            if !open || enter_or_esc {
+                self.about_open = false;
             }
         }
     }
