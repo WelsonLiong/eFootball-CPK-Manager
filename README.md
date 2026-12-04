@@ -1,5 +1,5 @@
 # eFootball CPK Manager
-<img width="1102" height="632" alt="image" src="https://github.com/user-attachments/assets/30d192c3-da17-4dcd-b9e0-45ef455d81d1" />
+<img width="800" alt="image" src="https://github.com/user-attachments/assets/30d192c3-da17-4dcd-b9e0-45ef455d81d1" />
 
 Standalone Windows GUI and CLI for unpacking and building eFootball CriWare `.cpk` archives, with automatic SHA-256 filename restoration.
 
