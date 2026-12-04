@@ -1,0 +1,71 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <defs>
+    
+    <clipPath id="ball-clip">
+      <circle cx="314" cy="190" r="56" />
+    </clipPath>
+  </defs>
+
+  
+  <rect x="16" y="16" width="480" height="480" rx="112" ry="112" fill="#14234E" />
+
+  
+  <g stroke="#000000" stroke-width="11" stroke-linejoin="round" stroke-linecap="round">
+    
+    <polygon points="126,122 210,98 234,206 150,230" fill="#6AD488" />
+    
+    <polygon points="210,98 272,104 296,212 234,206" fill="#5AB2EA" />
+  </g>
+
+  
+  <g>
+    <circle cx="314" cy="190" r="56" fill="#FFFFFF" />
+    <g clip-path="url(#ball-clip)" fill="#000000">
+      
+      <polygon points="314,166 336,181 328,204 300,204 292,181" />
+      
+      <polygon points="290,132 338,132 330,149 314,154 298,149" />
+      
+      <polygon points="256,154 276,156 283,174 273,192 256,192" />
+      
+      <polygon points="372,154 352,156 345,174 355,192 372,192" />
+    </g>
+    <circle cx="314" cy="190" r="56" fill="none" stroke="#000000" stroke-width="11" />
+  </g>
+
+  
+  <g stroke="#000000" stroke-width="11" stroke-linejoin="round" stroke-linecap="round">
+    
+    <polygon points="114,200 318,200 318,428 114,428" fill="#FFD00A" />
+    
+    <polygon points="318,200 398,200 398,400 318,428" fill="#F2B407" />
+  </g>
+
+  
+  <g stroke="#000000" stroke-width="11" stroke-linejoin="round" stroke-linecap="round">
+    
+    <polygon points="114,200 318,200 284,260 78,260" fill="#FFD00A" />
+    
+    <polygon points="318,200 398,200 434,260 352,260" fill="#F2B407" />
+  </g>
+
+  
+  <g fill="#000000" text-anchor="middle" font-family="system-ui, -apple-system, &#39;Segoe UI&#39;, Roboto, Arial, sans-serif">
+    <text x="216" y="354" font-size="84" font-weight="900" letter-spacing="-1">CPK</text>
+    <text x="216" y="394" font-size="26" font-weight="700" letter-spacing="1.5">MANAGER</text>
+  </g>
+
+  
+  <g transform="translate(358, 352)">
+    
+    <g fill="#000000">
+      <rect x="-5" y="-24" width="10" height="48" rx="2.5" />
+      <rect x="-5" y="-24" width="10" height="48" rx="2.5" transform="rotate(45)" />
+      <rect x="-5" y="-24" width="10" height="48" rx="2.5" transform="rotate(90)" />
+      <rect x="-5" y="-24" width="10" height="48" rx="2.5" transform="rotate(135)" />
+      <circle cx="0" cy="0" r="17.5" />
+    </g>
+    
+    <circle cx="0" cy="0" r="8.5" fill="#F2B407" />
+  </g>
+</svg>
