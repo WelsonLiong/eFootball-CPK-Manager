@@ -5,7 +5,7 @@ Standalone Windows GUI and CLI for unpacking and building eFootball CriWare `.cp
 
 ## Download
 
-Prebuilt Windows binaries (`eFootballCPKManager.exe` and `efootball-cpk-cli.exe`) are available on the [latest release](https://github.com/WelsonLiong/eFootball-CPK-Manager/releases/latest) page.
+Prebuilt Windows binaries (`eFootballCPKManager.exe` and `efootball-cpk-cli.exe`) are available on the [release](https://github.com/WelsonLiong/eFootball-CPK-Manager/releases/latest) page.
 
 ## Features
 
