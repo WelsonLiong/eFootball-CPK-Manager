@@ -2,7 +2,7 @@
 <img width="800" alt="eFootballCPKManager_zCjLewifxZ" src="https://github.com/user-attachments/assets/f66cc9bd-81f1-4858-a3b0-923416d46721" />
 
 
-Standalone Windows GUI and CLI for unpacking and building eFootball CriWare `.cpk` archives, with automatic SHA-256 filename restoration.
+Standalone Windows GUI and CLI written in Rust for unpacking and building eFootball CriWare `.cpk` archives, with automatic SHA-256 filename restoration.
 
 ## Download
 
