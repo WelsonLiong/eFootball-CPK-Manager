@@ -1,20 +1,16 @@
 # eFootball CPK Manager
 
-Standalone Windows GUI and CLI for unpacking and building Konami eFootball CriWare `.cpk` archives, with automatic SHA-256 filename restoration.
+Standalone Windows GUI and CLI for unpacking and building eFootball CriWare `.cpk` archives, with automatic SHA-256 filename restoration.
 
 ## Download
 
 Prebuilt Windows binaries (`eFootballCPKManager.exe` and `efootball-cpk-cli.exe`) are available on the [latest release](https://github.com/WelsonLiong/eFootball-CPK-Manager/releases/latest) page.
 
-Neither executable requires Python or external runtime DLLs.
-
 ## Features
 
 - Streams CriWare CPK archives with `@UTF` XOR decryption, `CRILAYLA` decompression, and `ETOC` timestamp decoding.
 - Automatically restores Konami's SHA-256 hashed TOC entries (`SHA256(UPPERCASE(rel_path))`) using built-in path tables, flow JSON reference scanning, `eFootball.exe` string scanning, and parallel uniform template sweeps. Restores 22 of 23 eFootball CPKs at 100% (4,416 / 4,430 entries overall).
-- Keeps extracted file contents raw (exact bytes stored in the CPK) and skips unresolved 64-character hex filenames by default on Extract All.
 - Builds valid CriWare CPKs from any folder (2048-byte aligned payloads, encrypted `@UTF`, sorted `TOC` IDs). Plain paths are written by default; enable `Hash filenames` (or `--hash-names`) to hash paths for Konami's v6.2+ loader.
-- Desktop GUI with 8 sortable columns, live filtering, drag-and-drop for `.cpk` files and folders, right-click context menu, archive info dialog, and background worker threads.
 
 ## CLI Usage
 
