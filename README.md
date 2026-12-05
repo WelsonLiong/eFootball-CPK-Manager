@@ -8,9 +8,9 @@ Standalone Windows GUI and CLI written in Rust for unpacking and building eFootb
 
 Prebuilt portable Windows binaries are available on the [Releases](https://github.com/WelsonLiong/eFootball-CPK-Manager/releases/latest) page:
 
-- **GUI (`eFootballCPKManager.exe`)** — Standalone desktop app with a graphical interface.
-- **CLI (`efootball-cpk-cli.exe`)** — Standalone command-line tool for scripting and terminal use.
-- **Portable Bundle (`eFootballCPKManager-vX.X.X-win64.zip`)** — Archive containing both the GUI and CLI executables.
+- **GUI (`eFootballCPKManager.exe`)** : Standalone desktop app with a graphical interface.
+- **CLI (`efootball-cpk-cli.exe`)** : Standalone command-line tool for scripting and terminal use.
+- **Portable Bundle (`eFootballCPKManager-vX.X.X-win64.zip`)** : Archive containing both the GUI and CLI executables.
 
 ## Features
 
