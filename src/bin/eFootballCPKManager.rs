@@ -109,6 +109,9 @@ struct CpkToolApp {
     available_update: Option<ReleaseInfo>,
     update_modal: Option<ReleaseInfo>,
     update_checking: bool,
+    screenshot_out: Option<PathBuf>,
+    screenshot_requested: bool,
+    screenshot_frames: u32,
     events: Arc<Mutex<Vec<WorkerEvent>>>,
 }
 
@@ -142,9 +145,59 @@ impl Default for CpkToolApp {
             available_update: None,
             update_modal: None,
             update_checking: false,
+            screenshot_out: None,
+            screenshot_requested: false,
+            screenshot_frames: 0,
             events: Arc::new(Mutex::new(Vec::new())),
         }
     }
+}
+
+fn write_rgba_png(path: &Path, width: usize, height: usize, rgba: &[u8]) -> std::io::Result<()> {
+    use flate2::write::ZlibEncoder;
+    use flate2::Compression;
+    use std::io::Write;
+
+    fn crc32(data: &[u8]) -> u32 {
+        let mut crc: u32 = 0xFFFF_FFFF;
+        for &b in data {
+            crc ^= b as u32;
+            for _ in 0..8 {
+                let mask = (crc & 1).wrapping_neg();
+                crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+            }
+        }
+        !crc
+    }
+    fn push_chunk(out: &mut Vec<u8>, tag: &[u8; 4], payload: &[u8]) {
+        out.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+        let start = out.len();
+        out.extend_from_slice(tag);
+        out.extend_from_slice(payload);
+        let crc = crc32(&out[start..]);
+        out.extend_from_slice(&crc.to_be_bytes());
+    }
+
+    let mut raw = Vec::with_capacity(height * (1 + width * 4));
+    for y in 0..height {
+        raw.push(0); // filter None
+        let row = &rgba[y * width * 4..(y + 1) * width * 4];
+        raw.extend_from_slice(row);
+    }
+    let mut enc = ZlibEncoder::new(Vec::new(), Compression::fast());
+    enc.write_all(&raw)?;
+    let compressed = enc.finish()?;
+
+    let mut png = Vec::with_capacity(compressed.len() + 128);
+    png.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+    let mut ihdr = Vec::with_capacity(13);
+    ihdr.extend_from_slice(&(width as u32).to_be_bytes());
+    ihdr.extend_from_slice(&(height as u32).to_be_bytes());
+    ihdr.extend_from_slice(&[8, 6, 0, 0, 0]); // 8-bit RGBA
+    push_chunk(&mut png, b"IHDR", &ihdr);
+    push_chunk(&mut png, b"IDAT", &compressed);
+    push_chunk(&mut png, b"IEND", &[]);
+    std::fs::write(path, png)
 }
 
 fn recent_file_path() -> Option<PathBuf> {
@@ -813,7 +866,10 @@ fn menu_shortcut_button(ui: &mut egui::Ui, enabled: bool, label: &str, shortcut:
 }
 
 impl eframe::App for CpkToolApp {
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        let is_dark = ctx.theme() == egui::Theme::Dark;
+
         self.drain_events();
         if self.rows_dirty {
             self.rebuild_rows();
@@ -825,7 +881,7 @@ impl eframe::App for CpkToolApp {
                 i.raw
                     .dropped_files
                     .iter()
-                    .filter_map(|f| f.path.clone())
+                    .map(|f| f.path().to_path_buf())
                     .collect()
             });
             if let Some(p) = dropped.into_iter().next() {
@@ -865,13 +921,13 @@ impl eframe::App for CpkToolApp {
                 )
             });
             if open_cpk_k {
-                self.open_cpk_dialog(ctx);
+                self.open_cpk_dialog(&ctx);
             } else if open_dir_k {
-                self.open_folder_dialog(ctx);
+                self.open_folder_dialog(&ctx);
             } else if ext_sel_k && has_sel {
-                self.extract_selected(ctx);
+                self.extract_selected(&ctx);
             } else if ext_all_k && in_cpk {
-                self.extract_all(ctx);
+                self.extract_all(&ctx);
             } else if build_k && in_dir {
                 self.start_build(ctx.clone());
             }
@@ -880,29 +936,29 @@ impl eframe::App for CpkToolApp {
         // Menu bar
         let mut recent_to_open: Option<PathBuf> = None;
         let mut clear_recent = false;
-        egui::TopBottomPanel::top("menu_bar").show(ctx, |ui| {
-            egui::menu::bar(ui, |ui| {
+        egui::Panel::top("menu_bar").show(ui, |ui| {
+            egui::MenuBar::new().ui(ui, |ui| {
                 ui.menu_button("File", |ui| {
                     ui.set_min_width(230.0);
                     if menu_shortcut_button(ui, !self.busy, "Open CPK...", "Ctrl+O") {
-                        ui.close_menu();
-                        self.open_cpk_dialog(ctx);
+                        ui.close();
+                        self.open_cpk_dialog(&ctx);
                     }
                     if menu_shortcut_button(ui, !self.busy, "Open Folder to Pack...", "Ctrl+Shift+O") {
-                        ui.close_menu();
-                        self.open_folder_dialog(ctx);
+                        ui.close();
+                        self.open_folder_dialog(&ctx);
                     }
                     ui.separator();
                     if menu_shortcut_button(ui, has_sel, "Extract Selected...", "Ctrl+E") {
-                        ui.close_menu();
-                        self.extract_selected(ctx);
+                        ui.close();
+                        self.extract_selected(&ctx);
                     }
                     if menu_shortcut_button(ui, in_cpk, "Extract All...", "Ctrl+Shift+E") {
-                        ui.close_menu();
-                        self.extract_all(ctx);
+                        ui.close();
+                        self.extract_all(&ctx);
                     }
                     if menu_shortcut_button(ui, in_dir, "Build CPK...", "Ctrl+B") {
-                        ui.close_menu();
+                        ui.close();
                         self.start_build(ctx.clone());
                     }
                     ui.separator();
@@ -915,20 +971,36 @@ impl eframe::App for CpkToolApp {
                                 let label = p.to_string_lossy().replace('\\', "/");
                                 if ui.add_enabled(!self.busy, egui::Button::new(label)).clicked() {
                                     recent_to_open = Some(p.clone());
-                                    ui.close_menu();
+                                    ui.close();
                                 }
                             }
                             ui.separator();
                             if ui.button("Clear Recent").clicked() {
                                 clear_recent = true;
-                                ui.close_menu();
+                                ui.close();
                             }
                         }
                     });
                     ui.separator();
                     if menu_shortcut_button(ui, true, "Exit", "Alt+F4") {
-                        ui.close_menu();
+                        ui.close();
                         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    }
+                });
+
+                ui.menu_button("View", |ui| {
+                    ui.set_min_width(150.0);
+                    if ui.selectable_label(is_dark, "Dark Mode").clicked() {
+                        self.update_state.theme = "dark".to_string();
+                        save_update_state(&self.update_state);
+                        ctx.set_theme(egui::ThemePreference::Dark);
+                        ui.close();
+                    }
+                    if ui.selectable_label(!is_dark, "Light Mode").clicked() {
+                        self.update_state.theme = "light".to_string();
+                        save_update_state(&self.update_state);
+                        ctx.set_theme(egui::ThemePreference::Light);
+                        ui.close();
                     }
                 });
 
@@ -943,7 +1015,7 @@ impl eframe::App for CpkToolApp {
                         .add_enabled(!self.update_checking, egui::Button::new(check_label))
                         .clicked()
                     {
-                        ui.close_menu();
+                        ui.close();
                         self.start_update_check(true, ctx.clone());
                     }
                     if ui
@@ -957,7 +1029,7 @@ impl eframe::App for CpkToolApp {
                     }
                     ui.separator();
                     if ui.button("About...").clicked() {
-                        ui.close_menu();
+                        ui.close();
                         self.about_open = true;
                     }
                 });
@@ -996,7 +1068,7 @@ impl eframe::App for CpkToolApp {
         }
 
         // Top toolbar
-        egui::TopBottomPanel::top("top_bar").show(ctx, |ui| {
+        egui::Panel::top("top_bar").show(ui, |ui| {
             ui.add_space(4.0);
             ui.horizontal(|ui| {
                 ui.label("Source");
@@ -1009,13 +1081,13 @@ impl eframe::App for CpkToolApp {
                     .add_enabled(!self.busy, egui::Button::new("Open CPK..."))
                     .clicked()
                 {
-                    self.open_cpk_dialog(ctx);
+                    self.open_cpk_dialog(&ctx);
                 }
                 if ui
                     .add_enabled(!self.busy, egui::Button::new("Open Folder..."))
                     .clicked()
                 {
-                    self.open_folder_dialog(ctx);
+                    self.open_folder_dialog(&ctx);
                 }
                 ui.separator();
                 ui.label("Filter");
@@ -1031,7 +1103,7 @@ impl eframe::App for CpkToolApp {
         });
 
         // Bottom status + action bar
-        egui::TopBottomPanel::bottom("bottom_bar").show(ctx, |ui| {
+        egui::Panel::bottom("bottom_bar").show(ui, |ui| {
             ui.add_space(4.0);
             let pb = egui::ProgressBar::new(self.progress).desired_height(10.0);
             ui.add(if self.busy && self.progress == 0.0 {
@@ -1111,7 +1183,18 @@ impl eframe::App for CpkToolApp {
         let mut ctx_extract_sel = false;
         let mut ctx_copy_path: Option<String> = None;
 
-        egui::CentralPanel::default().show(ctx, |ui| {
+        let hdr_text_color = if is_dark {
+            egui::Color32::from_rgb(235, 235, 235)
+        } else {
+            egui::Color32::BLACK
+        };
+        let hdr_hover_color = if is_dark {
+            egui::Color32::from_rgb(52, 56, 62)
+        } else {
+            egui::Color32::from_rgb(225, 234, 245)
+        };
+
+        egui::CentralPanel::default().show(ui, |ui| {
             let mut sort_clicked: Option<SortCol> = None;
             let ctrl_down = ctx.input(|i| i.modifiers.ctrl || i.modifiers.command);
 
@@ -1142,23 +1225,22 @@ impl eframe::App for CpkToolApp {
                     for (col_id, label) in cols {
                         header.col(|ui| {
                             let is_sorted = self.sort_col == col_id;
-                            let text_w = ui.fonts(|f| {
+                            let text_w = ui.fonts_mut(|f| {
                                 f.layout_no_wrap(
                                     label.to_string(),
                                     egui::FontId::new(13.0, egui::FontFamily::Proportional),
-                                    egui::Color32::from_rgb(235, 235, 235),
+                                    hdr_text_color,
                                 )
                                 .size()
                                 .x
                             });
-                            let desired = egui::vec2((text_w + if is_sorted { 18.0 } else { 8.0 }).max(ui.available_width()), 20.0);
+                            let desired = egui::vec2(
+                                (text_w + if is_sorted { 18.0 } else { 8.0 }).max(ui.available_width()),
+                                20.0,
+                            );
                             let (rect, resp) = ui.allocate_exact_size(desired, egui::Sense::click());
                             if resp.hovered() {
-                                ui.painter().rect_filled(
-                                    rect,
-                                    2.0,
-                                    egui::Color32::from_rgb(52, 56, 62),
-                                );
+                                ui.painter().rect_filled(rect, 2.0, hdr_hover_color);
                             }
                             let text_pos = egui::pos2(rect.left() + 4.0, rect.center().y);
                             ui.painter().text(
@@ -1166,7 +1248,7 @@ impl eframe::App for CpkToolApp {
                                 egui::Align2::LEFT_CENTER,
                                 label,
                                 egui::FontId::new(13.0, egui::FontFamily::Proportional),
-                                egui::Color32::from_rgb(235, 235, 235),
+                                hdr_text_color,
                             );
                             if is_sorted {
                                 let cx = text_pos.x + text_w + 8.0;
@@ -1186,7 +1268,7 @@ impl eframe::App for CpkToolApp {
                                 };
                                 ui.painter().add(egui::Shape::convex_polygon(
                                     pts,
-                                    egui::Color32::from_rgb(235, 235, 235),
+                                    hdr_text_color,
                                     egui::Stroke::NONE,
                                 ));
                             }
@@ -1256,11 +1338,11 @@ impl eframe::App for CpkToolApp {
                                     self.selected.insert(orig_idx);
                                 }
                                 ctx_extract_sel = true;
-                                ui.close_menu();
+                                ui.close();
                             }
                             if ui.button("Copy Path").clicked() {
                                 ctx_copy_path = Some(r.path.clone());
-                                ui.close_menu();
+                                ui.close();
                             }
                         });
                     });
@@ -1279,21 +1361,55 @@ impl eframe::App for CpkToolApp {
             ctx.copy_text(p);
         }
 
+        let modal_fill = if is_dark {
+            egui::Color32::from_rgb(37, 37, 38)
+        } else {
+            egui::Color32::WHITE
+        };
+        let modal_stroke = if is_dark {
+            egui::Color32::from_rgb(72, 72, 78)
+        } else {
+            egui::Color32::from_rgb(180, 184, 190)
+        };
+        let modal_text = if is_dark {
+            egui::Color32::from_rgb(235, 235, 235)
+        } else {
+            egui::Color32::BLACK
+        };
+        let modal_subtext = if is_dark {
+            egui::Color32::from_rgb(195, 195, 195)
+        } else {
+            egui::Color32::from_rgb(60, 60, 65)
+        };
+        let cur_style = ctx.style_of(ctx.theme());
+
         // Hover drop overlay
         let hovering_files = ctx.input(|i| !i.raw.hovered_files.is_empty());
         if hovering_files && !self.busy {
             let painter = ctx.layer_painter(egui::LayerId::new(
                 egui::Order::Foreground,
-                egui::Id::new("drop_overlay"),
+                egui::Id::unique("drop_overlay"),
             ));
-            let screen = ctx.screen_rect();
-            painter.rect_filled(screen, 0.0, egui::Color32::from_rgba_unmultiplied(38, 79, 120, 75));
+            let screen = ctx.content_rect();
+            painter.rect_filled(
+                screen,
+                0.0,
+                if is_dark {
+                    egui::Color32::from_rgba_unmultiplied(38, 79, 120, 75)
+                } else {
+                    egui::Color32::from_rgba_unmultiplied(30, 90, 180, 45)
+                },
+            );
             painter.text(
                 screen.center(),
                 egui::Align2::CENTER_CENTER,
                 "Drop .cpk file (unpack) or folder (build CPK)",
                 egui::FontId::proportional(20.0),
-                egui::Color32::from_rgb(235, 245, 255),
+                if is_dark {
+                    egui::Color32::from_rgb(235, 245, 255)
+                } else {
+                    egui::Color32::from_rgb(15, 45, 100)
+                },
             );
         }
 
@@ -1303,12 +1419,12 @@ impl eframe::App for CpkToolApp {
                 i.key_pressed(egui::Key::Escape) || i.key_pressed(egui::Key::Enter)
             });
 
-            egui::Area::new(egui::Id::new("modal_backdrop"))
+            egui::Area::new(egui::Id::unique("modal_backdrop"))
                 .order(egui::Order::Middle)
                 .fixed_pos(egui::Pos2::ZERO)
                 .interactable(true)
-                .show(ctx, |ui| {
-                    let screen = ctx.screen_rect();
+                .show(&ctx, |ui| {
+                    let screen = ctx.content_rect();
                     ui.allocate_rect(screen, egui::Sense::click());
                     ui.painter().rect_filled(
                         screen,
@@ -1318,51 +1434,40 @@ impl eframe::App for CpkToolApp {
                 });
 
             let mut open = true;
-            egui::Window::new(
-                egui::RichText::new(title)
-                    .strong()
-                    .color(egui::Color32::from_rgb(240, 240, 240)),
-            )
-            .order(egui::Order::Foreground)
-            .collapsible(false)
-            .resizable(false)
-            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-            .frame(
-                egui::Frame::window(&ctx.style())
-                    .inner_margin(egui::Margin::same(16.0))
-                    .rounding(6.0)
-                    .fill(egui::Color32::from_rgb(37, 37, 38))
-                    .stroke(egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(72, 72, 78))),
-            )
-            .open(&mut open)
-            .show(ctx, |ui| {
-                ui.set_width(440.0);
-                ui.add(
-                    egui::Label::new(
-                        egui::RichText::new(msg)
-                            .size(13.0)
-                            .color(egui::Color32::from_rgb(235, 235, 235)),
-                    )
-                    .wrap(),
-                );
-                ui.add_space(14.0);
-                ui.separator();
-                ui.add_space(8.0);
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui
-                        .add_sized(
-                            [88.0, 26.0],
-                            egui::Button::new(
-                                egui::RichText::new("OK")
-                                    .color(egui::Color32::from_rgb(240, 240, 240)),
-                            ),
-                        )
-                        .clicked()
-                    {
-                        self.dialog_modal = None;
-                    }
+            egui::Window::new(egui::RichText::new(title).strong().color(modal_text))
+                .order(egui::Order::Foreground)
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+                .frame(
+                    egui::Frame::window(&cur_style)
+                        .inner_margin(egui::Margin::same(16))
+                        .corner_radius(6.0)
+                        .fill(modal_fill)
+                        .stroke(egui::Stroke::new(1.0_f32, modal_stroke)),
+                )
+                .open(&mut open)
+                .show(&ctx, |ui| {
+                    ui.set_width(440.0);
+                    ui.add(
+                        egui::Label::new(egui::RichText::new(msg).size(13.0).color(modal_text))
+                            .wrap(),
+                    );
+                    ui.add_space(14.0);
+                    ui.separator();
+                    ui.add_space(8.0);
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui
+                            .add_sized(
+                                [88.0, 26.0],
+                                egui::Button::new(egui::RichText::new("OK").color(modal_text)),
+                            )
+                            .clicked()
+                        {
+                            self.dialog_modal = None;
+                        }
+                    });
                 });
-            });
             if !open || enter_or_esc {
                 self.dialog_modal = None;
             }
@@ -1374,12 +1479,12 @@ impl eframe::App for CpkToolApp {
                 i.key_pressed(egui::Key::Escape) || i.key_pressed(egui::Key::Enter)
             });
 
-            egui::Area::new(egui::Id::new("about_backdrop"))
+            egui::Area::new(egui::Id::unique("about_backdrop"))
                 .order(egui::Order::Middle)
                 .fixed_pos(egui::Pos2::ZERO)
                 .interactable(true)
-                .show(ctx, |ui| {
-                    let screen = ctx.screen_rect();
+                .show(&ctx, |ui| {
+                    let screen = ctx.content_rect();
                     ui.allocate_rect(screen, egui::Sense::click());
                     ui.painter().rect_filled(
                         screen,
@@ -1392,21 +1497,21 @@ impl eframe::App for CpkToolApp {
             egui::Window::new(
                 egui::RichText::new("About eFootball CPK Manager")
                     .strong()
-                    .color(egui::Color32::from_rgb(240, 240, 240)),
+                    .color(modal_text),
             )
             .order(egui::Order::Foreground)
             .collapsible(false)
             .resizable(false)
             .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
             .frame(
-                egui::Frame::window(&ctx.style())
-                    .inner_margin(egui::Margin::same(18.0))
-                    .rounding(6.0)
-                    .fill(egui::Color32::from_rgb(37, 37, 38))
-                    .stroke(egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(72, 72, 78))),
+                egui::Frame::window(&cur_style)
+                    .inner_margin(egui::Margin::same(18))
+                    .corner_radius(6.0)
+                    .fill(modal_fill)
+                    .stroke(egui::Stroke::new(1.0_f32, modal_stroke)),
             )
             .open(&mut open)
-            .show(ctx, |ui| {
+            .show(&ctx, |ui| {
                 ui.set_width(430.0);
                 ui.label(
                     egui::RichText::new(format!(
@@ -1415,7 +1520,7 @@ impl eframe::App for CpkToolApp {
                     ))
                     .size(16.0)
                     .strong()
-                    .color(egui::Color32::WHITE),
+                    .color(modal_text),
                 );
                 ui.add_space(4.0);
                 ui.label(
@@ -1423,19 +1528,19 @@ impl eframe::App for CpkToolApp {
                         "Standalone CriWare CPK browser, unpacker, and builder for eFootball with automatic SHA-256 filename restoration.",
                     )
                     .size(13.0)
-                    .color(egui::Color32::from_rgb(220, 220, 220)),
+                    .color(modal_text),
                 );
                 ui.add_space(10.0);
                 ui.label(
                     egui::RichText::new("Made by Welson Liong")
                         .size(13.0)
                         .strong()
-                        .color(egui::Color32::from_rgb(235, 235, 235)),
+                        .color(modal_text),
                 );
                 ui.label(
                     egui::RichText::new("Licensed under GNU GPL v3.0")
                         .size(12.0)
-                        .color(egui::Color32::from_rgb(190, 190, 190)),
+                        .color(modal_subtext),
                 );
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
@@ -1451,7 +1556,7 @@ impl eframe::App for CpkToolApp {
                         "If this program helped you, you can support me here:",
                     )
                     .size(13.0)
-                    .color(egui::Color32::from_rgb(230, 230, 230)),
+                    .color(modal_text),
                 );
                 ui.hyperlink_to(
                     "https://ko-fi.com/welsonliong",
@@ -1464,10 +1569,7 @@ impl eframe::App for CpkToolApp {
                     if ui
                         .add_sized(
                             [88.0, 26.0],
-                            egui::Button::new(
-                                egui::RichText::new("OK")
-                                    .color(egui::Color32::from_rgb(240, 240, 240)),
-                            ),
+                            egui::Button::new(egui::RichText::new("OK").color(modal_text)),
                         )
                         .clicked()
                     {
@@ -1484,12 +1586,12 @@ impl eframe::App for CpkToolApp {
         if let Some(info) = self.update_modal.clone() {
             let esc = ctx.input(|i| i.key_pressed(egui::Key::Escape));
 
-            egui::Area::new(egui::Id::new("update_backdrop"))
+            egui::Area::new(egui::Id::unique("update_backdrop"))
                 .order(egui::Order::Middle)
                 .fixed_pos(egui::Pos2::ZERO)
                 .interactable(true)
-                .show(ctx, |ui| {
-                    let screen = ctx.screen_rect();
+                .show(&ctx, |ui| {
+                    let screen = ctx.content_rect();
                     ui.allocate_rect(screen, egui::Sense::click());
                     ui.painter().rect_filled(
                         screen,
@@ -1503,21 +1605,21 @@ impl eframe::App for CpkToolApp {
             egui::Window::new(
                 egui::RichText::new("Update Available")
                     .strong()
-                    .color(egui::Color32::from_rgb(240, 240, 240)),
+                    .color(modal_text),
             )
             .order(egui::Order::Foreground)
             .collapsible(false)
             .resizable(false)
             .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
             .frame(
-                egui::Frame::window(&ctx.style())
-                    .inner_margin(egui::Margin::same(18.0))
-                    .rounding(6.0)
-                    .fill(egui::Color32::from_rgb(37, 37, 38))
-                    .stroke(egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(72, 72, 78))),
+                egui::Frame::window(&cur_style)
+                    .inner_margin(egui::Margin::same(18))
+                    .corner_radius(6.0)
+                    .fill(modal_fill)
+                    .stroke(egui::Stroke::new(1.0_f32, modal_stroke)),
             )
             .open(&mut open)
-            .show(ctx, |ui| {
+            .show(&ctx, |ui| {
                 ui.set_width(460.0);
                 ui.label(
                     egui::RichText::new(format!(
@@ -1526,7 +1628,7 @@ impl eframe::App for CpkToolApp {
                     ))
                     .size(14.5)
                     .strong()
-                    .color(egui::Color32::WHITE),
+                    .color(modal_text),
                 );
                 ui.add_space(4.0);
                 ui.label(
@@ -1535,15 +1637,20 @@ impl eframe::App for CpkToolApp {
                         env!("CARGO_PKG_VERSION")
                     ))
                     .size(12.5)
-                    .color(egui::Color32::from_rgb(195, 195, 195)),
+                    .color(modal_subtext),
                 );
                 if !info.body.trim().is_empty() {
                     ui.add_space(10.0);
-                    egui::Frame::none()
-                        .fill(egui::Color32::from_rgb(26, 26, 28))
-                        .stroke(egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(56, 56, 62)))
-                        .rounding(4.0)
-                        .inner_margin(egui::Margin::same(10.0))
+                    let notes_bg = if is_dark {
+                        egui::Color32::from_rgb(26, 26, 28)
+                    } else {
+                        egui::Color32::from_rgb(244, 246, 249)
+                    };
+                    egui::Frame::new()
+                        .fill(notes_bg)
+                        .stroke(egui::Stroke::new(1.0_f32, modal_stroke))
+                        .corner_radius(4.0)
+                        .inner_margin(egui::Margin::same(10))
                         .show(ui, |ui| {
                             egui::ScrollArea::vertical()
                                 .max_height(160.0)
@@ -1552,7 +1659,7 @@ impl eframe::App for CpkToolApp {
                                         egui::Label::new(
                                             egui::RichText::new(info.body.trim())
                                                 .size(12.5)
-                                                .color(egui::Color32::from_rgb(225, 225, 225)),
+                                                .color(modal_text),
                                         )
                                         .wrap(),
                                     );
@@ -1590,10 +1697,33 @@ impl eframe::App for CpkToolApp {
                 self.update_modal = None;
             }
         }
+
+        // Optional automated screenshot capture (--screenshot <path.png>)
+        if let Some(out_path) = self.screenshot_out.clone() {
+            if !self.busy {
+                self.screenshot_frames += 1;
+                if self.screenshot_frames >= 6 && !self.screenshot_requested {
+                    self.screenshot_requested = true;
+                    self.screenshot_out = None;
+                    let ctx_close = ctx.clone();
+                    ctx.request_screenshot(move |img| {
+                        let [w, h] = img.resolution();
+                        let mut rgba = Vec::with_capacity(w * h * 4);
+                        for px in img.pixels() {
+                            rgba.extend_from_slice(&px.to_array());
+                        }
+                        let _ = write_rgba_png(&out_path, w, h, &rgba);
+                        ctx_close.send_viewport_cmd(egui::ViewportCommand::Close);
+                        ctx_close.request_repaint();
+                    });
+                }
+                ctx.request_repaint();
+            }
+        }
     }
 }
 
-fn configure_ui(ctx: &egui::Context) {
+fn configure_ui(ctx: &egui::Context, start_light: bool) {
     let mut fonts = egui::FontDefinitions::default();
     if let Ok(bytes) = std::fs::read(r"C:\Windows\Fonts\segoeui.ttf") {
         fonts.font_data.insert(
@@ -1616,20 +1746,39 @@ fn configure_ui(ctx: &egui::Context) {
     ctx.set_fonts(fonts);
 
     let text_light = egui::Color32::from_rgb(232, 232, 232);
-    let mut visuals = egui::Visuals::dark();
-    visuals.panel_fill = egui::Color32::from_rgb(30, 30, 30);
-    visuals.window_fill = egui::Color32::from_rgb(37, 37, 38);
-    visuals.extreme_bg_color = egui::Color32::from_rgb(24, 24, 24);
-    visuals.faint_bg_color = egui::Color32::from_rgb(36, 36, 38);
-    visuals.widgets.noninteractive.fg_stroke.color = text_light;
-    visuals.widgets.inactive.fg_stroke.color = text_light;
-    visuals.widgets.hovered.fg_stroke.color = egui::Color32::WHITE;
-    visuals.widgets.active.fg_stroke.color = egui::Color32::WHITE;
-    visuals.selection.bg_fill = egui::Color32::from_rgb(38, 79, 120);
-    visuals.selection.stroke = egui::Stroke::new(1.0_f32, egui::Color32::WHITE);
-    ctx.set_visuals(visuals);
+    let mut dark = egui::Visuals::dark();
+    dark.panel_fill = egui::Color32::from_rgb(30, 30, 30);
+    dark.window_fill = egui::Color32::from_rgb(37, 37, 38);
+    dark.extreme_bg_color = egui::Color32::from_rgb(24, 24, 24);
+    dark.faint_bg_color = egui::Color32::from_rgb(36, 36, 38);
+    dark.widgets.noninteractive.fg_stroke.color = text_light;
+    dark.widgets.inactive.fg_stroke.color = text_light;
+    dark.widgets.hovered.fg_stroke.color = egui::Color32::WHITE;
+    dark.widgets.active.fg_stroke.color = egui::Color32::WHITE;
+    dark.selection.bg_fill = egui::Color32::from_rgb(38, 79, 120);
+    dark.selection.stroke = egui::Stroke::new(1.0_f32, egui::Color32::WHITE);
+    ctx.set_visuals_of(egui::Theme::Dark, dark);
 
-    ctx.style_mut(|style| {
+    let mut light = egui::Visuals::light();
+    light.panel_fill = egui::Color32::from_rgb(245, 245, 247);
+    light.window_fill = egui::Color32::WHITE;
+    light.extreme_bg_color = egui::Color32::WHITE;
+    light.faint_bg_color = egui::Color32::from_rgb(244, 246, 249);
+    light.widgets.noninteractive.fg_stroke.color = egui::Color32::BLACK;
+    light.widgets.inactive.fg_stroke.color = egui::Color32::BLACK;
+    light.widgets.hovered.fg_stroke.color = egui::Color32::BLACK;
+    light.widgets.active.fg_stroke.color = egui::Color32::BLACK;
+    light.selection.bg_fill = egui::Color32::from_rgb(204, 228, 247);
+    light.selection.stroke = egui::Stroke::new(1.0_f32, egui::Color32::BLACK);
+    ctx.set_visuals_of(egui::Theme::Light, light);
+
+    ctx.set_theme(if start_light {
+        egui::ThemePreference::Light
+    } else {
+        egui::ThemePreference::Dark
+    });
+
+    ctx.all_styles_mut(|style| {
         style.interaction.selectable_labels = false;
         style.text_styles.insert(
             egui::TextStyle::Body,
@@ -1655,7 +1804,21 @@ fn configure_ui(ctx: &egui::Context) {
 }
 
 fn main() -> eframe::Result<()> {
-    let initial = std::env::args_os().nth(1).map(PathBuf::from);
+    let mut initial: Option<PathBuf> = None;
+    let mut cli_theme: Option<bool> = None;
+    let mut screenshot_out: Option<PathBuf> = None;
+    let mut args = std::env::args_os().skip(1);
+    while let Some(arg) = args.next() {
+        if arg == "--light" {
+            cli_theme = Some(true);
+        } else if arg == "--dark" {
+            cli_theme = Some(false);
+        } else if arg == "--screenshot" {
+            screenshot_out = args.next().map(PathBuf::from);
+        } else if initial.is_none() {
+            initial = Some(PathBuf::from(arg));
+        }
+    }
     let app_title = format!("eFootball CPK Manager v{}", env!("CARGO_PKG_VERSION"));
     let mut viewport = egui::ViewportBuilder::default()
         .with_title(app_title.clone())
@@ -1673,10 +1836,11 @@ fn main() -> eframe::Result<()> {
         &app_title,
         options,
         Box::new(move |cc| {
-            configure_ui(&cc.egui_ctx);
-            Ok(Box::new(
-                CpkToolApp::default().with_initial_target(initial, &cc.egui_ctx),
-            ))
+            let mut app = CpkToolApp::default();
+            app.screenshot_out = screenshot_out;
+            let start_light = cli_theme.unwrap_or_else(|| app.update_state.theme == "light");
+            configure_ui(&cc.egui_ctx, start_light);
+            Ok(Box::new(app.with_initial_target(initial, &cc.egui_ctx)))
         }),
     )
 }

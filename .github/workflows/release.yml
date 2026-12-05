@@ -24,21 +24,37 @@ jobs:
         run: |
           cargo build --release --target x86_64-pc-windows-gnu
 
-      - name: Package release archive
+      - name: Package release assets
         shell: pwsh
         run: |
           $tag = "${{ github.ref_name }}"
+          $out = "dist"
           $stage = "release-pkg"
-          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          New-Item -ItemType Directory -Force -Path $out, $stage | Out-Null
+
+          $gui = "$out\eFootballCPKManager-$tag.exe"
+          $cli = "$out\efootball-cpk-cli-$tag.exe"
+          $zip = "$out\eFootballCPKManager-win64-$tag.zip"
+
+          Copy-Item "target\x86_64-pc-windows-gnu\release\eFootballCPKManager.exe" $gui
+          Copy-Item "target\x86_64-pc-windows-gnu\release\efootball-cpk-cli.exe" $cli
+
           Copy-Item "target\x86_64-pc-windows-gnu\release\eFootballCPKManager.exe" $stage
           Copy-Item "target\x86_64-pc-windows-gnu\release\efootball-cpk-cli.exe" $stage
           Copy-Item "README.md", "LICENSE" $stage
-          Compress-Archive -Path "$stage\*" -DestinationPath "eFootballCPKManager-$tag-win64.zip"
+          Compress-Archive -Path "$stage\*" -DestinationPath $zip
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
+          generate_release_notes: true
+          body: |
+            ### Which file should I download?
+
+            - **eFootballCPKManager-${{ github.ref_name }}.exe**: Standalone desktop app with a graphical interface (recommended for most users).
+            - **efootball-cpk-cli-${{ github.ref_name }}.exe**: Standalone command-line tool for scripting and terminal use.
+            - **eFootballCPKManager-win64-${{ github.ref_name }}.zip**: Archive containing both the GUI and CLI executables, `README.md`, and `LICENSE`.
           files: |
-            target/x86_64-pc-windows-gnu/release/eFootballCPKManager.exe
-            target/x86_64-pc-windows-gnu/release/efootball-cpk-cli.exe
-            eFootballCPKManager-${{ github.ref_name }}-win64.zip
+            dist/eFootballCPKManager-${{ github.ref_name }}.exe
+            dist/efootball-cpk-cli-${{ github.ref_name }}.exe
+            dist/eFootballCPKManager-win64-${{ github.ref_name }}.zip

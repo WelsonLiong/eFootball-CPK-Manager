@@ -24,6 +24,7 @@ pub struct UpdateState {
     pub auto_check: bool,
     pub last_checked_unix: u64,
     pub skipped_version: Option<String>,
+    pub theme: String,
 }
 
 impl Default for UpdateState {
@@ -32,6 +33,7 @@ impl Default for UpdateState {
             auto_check: true,
             last_checked_unix: 0,
             skipped_version: None,
+            theme: "dark".to_string(),
         }
     }
 }
