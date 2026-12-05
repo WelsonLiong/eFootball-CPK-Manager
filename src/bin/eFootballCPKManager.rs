@@ -9,6 +9,10 @@ use efootball_cpk_manager::cpk_unpacker::{
     extract_entries, list_cpk_entries, resolve_cpk_entries, CpkEntry,
 };
 use efootball_cpk_manager::path_resolver::is_hashed_path;
+use efootball_cpk_manager::update_checker::{
+    fetch_latest_release, is_newer_version, load_update_state, now_unix_secs, save_update_state,
+    should_auto_check, ReleaseInfo, UpdateState,
+};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -69,6 +73,10 @@ enum WorkerEvent {
         title: String,
         message: String,
     },
+    UpdateChecked {
+        manual: bool,
+        result: Result<ReleaseInfo, String>,
+    },
 }
 
 struct CpkToolApp {
@@ -97,6 +105,10 @@ struct CpkToolApp {
     dialog_modal: Option<(String, String)>,
     about_open: bool,
     recent_items: Vec<PathBuf>,
+    update_state: UpdateState,
+    available_update: Option<ReleaseInfo>,
+    update_modal: Option<ReleaseInfo>,
+    update_checking: bool,
     events: Arc<Mutex<Vec<WorkerEvent>>>,
 }
 
@@ -126,6 +138,10 @@ impl Default for CpkToolApp {
             dialog_modal: None,
             about_open: false,
             recent_items: load_recent_items(),
+            update_state: load_update_state(),
+            available_update: None,
+            update_modal: None,
+            update_checking: false,
             events: Arc::new(Mutex::new(Vec::new())),
         }
     }
@@ -201,7 +217,26 @@ impl CpkToolApp {
                 self.start_load_folder(p, ctx.clone());
             }
         }
+        if should_auto_check(&self.update_state, now_unix_secs()) {
+            self.start_update_check(false, ctx.clone());
+        }
         self
+    }
+
+    fn start_update_check(&mut self, manual: bool, ctx: egui::Context) {
+        if self.update_checking {
+            return;
+        }
+        self.update_checking = true;
+        let events = Arc::clone(&self.events);
+        thread::spawn(move || {
+            let result = fetch_latest_release();
+            Self::push_event(
+                &events,
+                &ctx,
+                WorkerEvent::UpdateChecked { manual, result },
+            );
+        });
     }
 
     fn push_event(events: &Arc<Mutex<Vec<WorkerEvent>>>, ctx: &egui::Context, ev: WorkerEvent) {
@@ -515,6 +550,38 @@ impl CpkToolApp {
                     self.status_left = format!("{title}: {message}");
                     self.dialog_modal = Some((title, message));
                 }
+                WorkerEvent::UpdateChecked { manual, result } => {
+                    self.update_checking = false;
+                    match result {
+                        Ok(info) => {
+                            self.update_state.last_checked_unix = now_unix_secs();
+                            save_update_state(&self.update_state);
+                            if is_newer_version(env!("CARGO_PKG_VERSION"), &info.tag_name) {
+                                let skipped = self.update_state.skipped_version.as_deref()
+                                    == Some(info.tag_name.as_str());
+                                if manual {
+                                    self.available_update = Some(info.clone());
+                                    self.update_modal = Some(info);
+                                } else if !skipped {
+                                    self.available_update = Some(info);
+                                }
+                            } else if manual {
+                                self.dialog_modal = Some((
+                                    "Up to Date".to_string(),
+                                    format!(
+                                        "You are running the latest version (v{}).",
+                                        env!("CARGO_PKG_VERSION")
+                                    ),
+                                ));
+                            }
+                        }
+                        Err(err) => {
+                            if manual {
+                                self.dialog_modal = Some(("Update Check Failed".to_string(), err));
+                            }
+                        }
+                    }
+                }
             }
         }
     }
@@ -785,7 +852,7 @@ impl eframe::App for CpkToolApp {
         let has_sel = in_cpk && !self.selected.is_empty();
 
         // Keyboard shortcuts when no modal is open
-        if !self.busy && self.dialog_modal.is_none() && !self.about_open {
+        if !self.busy && self.dialog_modal.is_none() && !self.about_open && self.update_modal.is_none() {
             let (open_cpk_k, open_dir_k, ext_sel_k, ext_all_k, build_k) = ctx.input(|i| {
                 let ctrl = i.modifiers.ctrl || i.modifiers.command;
                 let shift = i.modifiers.shift;
@@ -866,12 +933,48 @@ impl eframe::App for CpkToolApp {
                 });
 
                 ui.menu_button("Help", |ui| {
-                    ui.set_min_width(140.0);
+                    ui.set_min_width(220.0);
+                    let check_label = if self.update_checking {
+                        "Checking for Updates..."
+                    } else {
+                        "Check for Updates..."
+                    };
+                    if ui
+                        .add_enabled(!self.update_checking, egui::Button::new(check_label))
+                        .clicked()
+                    {
+                        ui.close_menu();
+                        self.start_update_check(true, ctx.clone());
+                    }
+                    if ui
+                        .checkbox(
+                            &mut self.update_state.auto_check,
+                            "Check for Updates Automatically",
+                        )
+                        .changed()
+                    {
+                        save_update_state(&self.update_state);
+                    }
+                    ui.separator();
                     if ui.button("About...").clicked() {
                         ui.close_menu();
                         self.about_open = true;
                     }
                 });
+
+                if let Some(info) = self.available_update.clone() {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let btn = egui::Button::new(
+                            egui::RichText::new(format!("Update available: {}", info.tag_name))
+                                .size(12.0)
+                                .color(egui::Color32::WHITE),
+                        )
+                        .fill(egui::Color32::from_rgb(38, 79, 120));
+                        if ui.add(btn).clicked() {
+                            self.update_modal = Some(info);
+                        }
+                    });
+                }
             });
         });
 
@@ -1374,6 +1477,117 @@ impl eframe::App for CpkToolApp {
             });
             if !open || enter_or_esc {
                 self.about_open = false;
+            }
+        }
+
+        // Update available modal dialog
+        if let Some(info) = self.update_modal.clone() {
+            let esc = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+
+            egui::Area::new(egui::Id::new("update_backdrop"))
+                .order(egui::Order::Middle)
+                .fixed_pos(egui::Pos2::ZERO)
+                .interactable(true)
+                .show(ctx, |ui| {
+                    let screen = ctx.screen_rect();
+                    ui.allocate_rect(screen, egui::Sense::click());
+                    ui.painter().rect_filled(
+                        screen,
+                        0.0,
+                        egui::Color32::from_rgba_unmultiplied(0, 0, 0, 85),
+                    );
+                });
+
+            let mut open = true;
+            let mut close_modal = false;
+            egui::Window::new(
+                egui::RichText::new("Update Available")
+                    .strong()
+                    .color(egui::Color32::from_rgb(240, 240, 240)),
+            )
+            .order(egui::Order::Foreground)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .frame(
+                egui::Frame::window(&ctx.style())
+                    .inner_margin(egui::Margin::same(18.0))
+                    .rounding(6.0)
+                    .fill(egui::Color32::from_rgb(37, 37, 38))
+                    .stroke(egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(72, 72, 78))),
+            )
+            .open(&mut open)
+            .show(ctx, |ui| {
+                ui.set_width(460.0);
+                ui.label(
+                    egui::RichText::new(format!(
+                        "A new version of eFootball CPK Manager is available: {}",
+                        info.tag_name
+                    ))
+                    .size(14.5)
+                    .strong()
+                    .color(egui::Color32::WHITE),
+                );
+                ui.add_space(4.0);
+                ui.label(
+                    egui::RichText::new(format!(
+                        "Current version: v{}",
+                        env!("CARGO_PKG_VERSION")
+                    ))
+                    .size(12.5)
+                    .color(egui::Color32::from_rgb(195, 195, 195)),
+                );
+                if !info.body.trim().is_empty() {
+                    ui.add_space(10.0);
+                    egui::Frame::none()
+                        .fill(egui::Color32::from_rgb(26, 26, 28))
+                        .stroke(egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(56, 56, 62)))
+                        .rounding(4.0)
+                        .inner_margin(egui::Margin::same(10.0))
+                        .show(ui, |ui| {
+                            egui::ScrollArea::vertical()
+                                .max_height(160.0)
+                                .show(ui, |ui| {
+                                    ui.add(
+                                        egui::Label::new(
+                                            egui::RichText::new(info.body.trim())
+                                                .size(12.5)
+                                                .color(egui::Color32::from_rgb(225, 225, 225)),
+                                        )
+                                        .wrap(),
+                                    );
+                                });
+                        });
+                }
+                ui.add_space(14.0);
+                ui.separator();
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if ui.button("Skip This Version").clicked() {
+                        self.update_state.skipped_version = Some(info.tag_name.clone());
+                        save_update_state(&self.update_state);
+                        self.available_update = None;
+                        close_modal = true;
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let dl_btn = egui::Button::new(
+                            egui::RichText::new("Open Release Page")
+                                .strong()
+                                .color(egui::Color32::WHITE),
+                        )
+                        .fill(egui::Color32::from_rgb(38, 79, 120));
+                        if ui.add_sized([140.0, 26.0], dl_btn).clicked() {
+                            ctx.open_url(egui::OpenUrl::new_tab(&info.html_url));
+                            close_modal = true;
+                        }
+                        if ui.add_sized([76.0, 26.0], egui::Button::new("Close")).clicked() {
+                            close_modal = true;
+                        }
+                    });
+                });
+            });
+            if !open || esc || close_modal {
+                self.update_modal = None;
             }
         }
     }
