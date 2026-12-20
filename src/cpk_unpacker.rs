@@ -1,5 +1,6 @@
 //! Streaming CriWare CPK reader, @UTF decryptor, and CRILAYLA decompressor.
 
+use crate::cpk_index::{toc_is_hashed, write_index, CpkIndex, CpkIndexEntry};
 use crate::path_resolver::{detect_efootball_exe, is_hashed_path, resolve_hashes};
 use chrono::{DateTime, Local, TimeZone};
 use std::collections::HashMap;
@@ -491,6 +492,24 @@ where
             progress(idx, total, &entry.rel_path);
         }
     }
+
+    let source_name = cpk_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("archive.cpk")
+        .to_string();
+    let index = CpkIndex::new(
+        source_name,
+        to_extract
+            .iter()
+            .map(|e| CpkIndexEntry {
+                path: e.rel_path.replace('\\', "/"),
+                toc: e.raw_path.replace('\\', "/"),
+                hashed: toc_is_hashed(&e.raw_path),
+            })
+            .collect(),
+    );
+    write_index(output_dir, &index)?;
 
     Ok((total, skipped))
 }

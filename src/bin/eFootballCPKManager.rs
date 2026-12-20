@@ -4,7 +4,8 @@
 
 use eframe::egui;
 use egui_extras::{Column, TableBuilder};
-use efootball_cpk_manager::cpk_builder::{build_cpk, collect_folder_items, BuildItem};
+use efootball_cpk_manager::cpk_builder::{build_cpk_with_mode, collect_folder_items, BuildItem};
+use efootball_cpk_manager::cpk_index::NameMode;
 use efootball_cpk_manager::cpk_unpacker::{
     extract_entries, list_cpk_entries, resolve_cpk_entries, CpkEntry,
 };
@@ -91,7 +92,7 @@ struct CpkToolApp {
 
     source_text: String,
     filter_text: String,
-    hash_build: bool,
+    name_mode: NameMode,
     busy: bool,
     progress: f32,
     status_left: String,
@@ -128,7 +129,7 @@ impl Default for CpkToolApp {
             last_out: None,
             source_text: String::new(),
             filter_text: String::new(),
-            hash_build: false,
+            name_mode: NameMode::Auto,
             busy: false,
             progress: 0.0,
             status_left: "Drop a .cpk file (to unpack) or a folder (to build) onto this window."
@@ -475,14 +476,14 @@ impl CpkToolApp {
             return;
         }
 
-        let hash_names = self.hash_build;
+        let name_mode = self.name_mode;
         self.busy = true;
         self.progress = 0.0;
         self.status_left = format!("Building {}...", out_path.display());
         let events = Arc::clone(&self.events);
 
         thread::spawn(move || {
-            let res = build_cpk(&items, &out_path, hash_names, true, |idx, total, name| {
+            let res = build_cpk_with_mode(&items, &out_path, name_mode, true, |idx, total, name| {
                 let pct = (idx as f32) / (total.max(1) as f32);
                 Self::push_event(
                     &events,
@@ -853,7 +854,7 @@ impl CpkToolApp {
         } else {
             Some(self.cached_rows.iter().map(|r| r.idx).collect())
         };
-        self.start_extract(target, true, ctx.clone());
+        self.start_extract(target, false, ctx.clone());
     }
 }
 
@@ -1153,7 +1154,19 @@ impl eframe::App for CpkToolApp {
                     {
                         self.start_build(ctx.clone());
                     }
-                    ui.add_enabled(in_dir, egui::Checkbox::new(&mut self.hash_build, "Hash filenames"));
+                    ui.add_enabled_ui(in_dir, |ui| {
+                        egui::ComboBox::from_id_salt("name_mode")
+                            .selected_text(self.name_mode.label())
+                            .show_ui(ui, |ui| {
+                                ui.selectable_value(&mut self.name_mode, NameMode::Auto, NameMode::Auto.label());
+                                ui.selectable_value(
+                                    &mut self.name_mode,
+                                    NameMode::HashAll,
+                                    NameMode::HashAll.label(),
+                                );
+                                ui.selectable_value(&mut self.name_mode, NameMode::Plain, NameMode::Plain.label());
+                            });
+                    });
                     ui.add_space(6.0);
                     if ui
                         .add_enabled(in_cpk, egui::Button::new(egui::RichText::new("Extract All...").strong()))
@@ -1164,7 +1177,7 @@ impl eframe::App for CpkToolApp {
                         } else {
                             Some(self.cached_rows.iter().map(|r| r.idx).collect())
                         };
-                        self.start_extract(target, true, ctx.clone());
+                        self.start_extract(target, false, ctx.clone());
                     }
                 });
             });

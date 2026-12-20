@@ -1,7 +1,8 @@
 //! Command-line interface for eFootball CPK Manager.
 
 use clap::{Parser, Subcommand};
-use efootball_cpk_manager::cpk_builder::{build_cpk, collect_folder_items};
+use efootball_cpk_manager::cpk_builder::{build_cpk_with_mode, collect_folder_items};
+use efootball_cpk_manager::cpk_index::NameMode;
 use efootball_cpk_manager::cpk_unpacker::{extract_entries, list_cpk_entries, resolve_cpk_entries};
 use std::path::PathBuf;
 
@@ -32,6 +33,9 @@ enum Commands {
         filter: Option<String>,
         #[arg(long)]
         include_hashed: bool,
+        /// Skip unresolved 64-hex names instead of extracting them for a complete rebuild
+        #[arg(long)]
+        skip_unresolved: bool,
         #[arg(long)]
         exe: Option<PathBuf>,
         #[arg(long)]
@@ -41,8 +45,12 @@ enum Commands {
     Build {
         folder: PathBuf,
         output: Option<PathBuf>,
+        /// Hash every TOC filename
         #[arg(long)]
         hash_names: bool,
+        /// Write plain TOC paths (pre-6.2 archives such as dt000)
+        #[arg(long)]
+        plain_names: bool,
     },
 }
 
@@ -82,7 +90,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             cpk,
             output,
             filter,
-            include_hashed,
+            include_hashed: _,
+            skip_unresolved,
             exe,
             dict,
         } => {
@@ -96,7 +105,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             if let Some(f) = filter {
                 entries.retain(|e| matches_filter(&e.rel_path, &f));
             }
-            let (count, skipped) = extract_entries(&cpk, &entries, &out, !include_hashed, |i, n, p| {
+            let (count, skipped) = extract_entries(&cpk, &entries, &out, skip_unresolved, |i, n, p| {
                 println!("[{i}/{n}] {p}");
             })?;
             if skipped > 0 {
@@ -109,13 +118,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             folder,
             output,
             hash_names,
+            plain_names,
         } => {
             let out = output.unwrap_or_else(|| folder.with_extension("cpk"));
             let items = collect_folder_items(&folder)?;
-            let count = build_cpk(&items, &out, hash_names, true, |i, n, p| {
+            let mode = if hash_names {
+                NameMode::HashAll
+            } else if plain_names {
+                NameMode::Plain
+            } else {
+                NameMode::Auto
+            };
+            let count = build_cpk_with_mode(&items, &out, mode, true, |i, n, p| {
                 println!("[{i}/{n}] {p}");
             })?;
-            println!("Built {} ({count} file(s))", out.display());
+            println!("Built {} ({count} file(s), {})", out.display(), mode.label());
         }
     }
     Ok(())
