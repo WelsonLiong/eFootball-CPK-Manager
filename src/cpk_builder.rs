@@ -3,6 +3,9 @@
 //! Produces eFootball-compatible CPK archives (Version 7, Revision 15, 2048-byte
 //! aligned, encrypted @UTF headers/TOC, sorted TOC entries, uncompressed payloads).
 
+use crate::cpk_index::{
+    load_index, normalize_index_path, CpkIndexEntry, NameMode, INDEX_FILE_NAME,
+};
 use crate::cpk_unpacker::xor_utf;
 use crate::path_resolver::{hash_cpk_path, is_hashed_path};
 use chrono::{DateTime, Local};
@@ -183,6 +186,9 @@ fn collect_recursive(root: &Path, dir: &Path, out: &mut Vec<BuildItem>) -> io::R
                 .unwrap_or(&path)
                 .to_string_lossy()
                 .replace('\\', "/");
+            if rel == INDEX_FILE_NAME || rel.ends_with(&format!("/{INDEX_FILE_NAME}")) {
+                continue;
+            }
             let dt = meta
                 .modified()
                 .ok()
@@ -215,26 +221,89 @@ pub fn collect_folder_items(root_dir: &Path) -> io::Result<Vec<BuildItem>> {
     Ok(items)
 }
 
-fn make_toc_name(rel_path: &str, hash_names: bool) -> (String, String) {
-    let cleaned = rel_path.replace('\\', "/");
-    let cleaned = cleaned.trim_matches('/');
-    if hash_names {
-        if !cleaned.contains('/') && is_hashed_path(cleaned) {
-            return (String::new(), cleaned.to_ascii_lowercase());
-        }
-        return (String::new(), hash_cpk_path(cleaned));
-    }
-    if let Some((d, f)) = cleaned.rsplit_once('/') {
+fn split_toc_path(path: &str) -> (String, String) {
+    if let Some((d, f)) = path.rsplit_once('/') {
         (d.to_string(), f.to_string())
     } else {
-        (String::new(), cleaned.to_string())
+        (String::new(), path.to_string())
     }
+}
+
+fn hashed_toc_name(rel_path: &str) -> (String, String) {
+    if !rel_path.contains('/') && is_hashed_path(rel_path) {
+        (String::new(), rel_path.to_ascii_lowercase())
+    } else {
+        (String::new(), hash_cpk_path(rel_path))
+    }
+}
+
+fn make_toc_name(
+    rel_path: &str,
+    mode: NameMode,
+    index: &HashMap<String, CpkIndexEntry>,
+) -> (String, String) {
+    let cleaned = normalize_index_path(rel_path);
+    match mode {
+        NameMode::HashAll => hashed_toc_name(&cleaned),
+        NameMode::Plain => {
+            if let Some(entry) = index.get(&cleaned) {
+                if !entry.hashed {
+                    return split_toc_path(&normalize_index_path(&entry.toc));
+                }
+            }
+            split_toc_path(&cleaned)
+        }
+        NameMode::Auto => {
+            if let Some(entry) = index.get(&cleaned) {
+                if entry.hashed {
+                    return hashed_toc_name(&cleaned);
+                }
+                return split_toc_path(&normalize_index_path(&entry.toc));
+            }
+            if !cleaned.contains('/') && is_hashed_path(&cleaned) {
+                return (String::new(), cleaned.to_ascii_lowercase());
+            }
+            // No extract index: eFootball 6.2+ looks up most replaced archives by hash.
+            hashed_toc_name(&cleaned)
+        }
+    }
+}
+
+fn index_from_items(items: &[BuildItem]) -> HashMap<String, CpkIndexEntry> {
+    for item in items {
+        let mut dir = item.src_path.parent().map(Path::to_path_buf);
+        while let Some(cur) = dir {
+            if let Some(index) = load_index(&cur) {
+                return index.by_path();
+            }
+            dir = cur.parent().map(Path::to_path_buf);
+        }
+    }
+    HashMap::new()
 }
 
 pub fn build_cpk<F>(
     items: &[BuildItem],
     output_cpk: &Path,
     hash_names: bool,
+    encrypt_utf: bool,
+    progress: F,
+) -> io::Result<usize>
+where
+    F: FnMut(usize, usize, &str),
+{
+    let mode = if hash_names {
+        NameMode::HashAll
+    } else {
+        NameMode::Plain
+    };
+    build_cpk_with_mode(items, output_cpk, mode, encrypt_utf, progress)
+}
+
+pub fn build_cpk_with_mode<F>(
+    items: &[BuildItem],
+    output_cpk: &Path,
+    mode: NameMode,
     encrypt_utf: bool,
     mut progress: F,
 ) -> io::Result<usize>
@@ -248,26 +317,22 @@ where
         ));
     }
 
+    let index = index_from_items(items);
     let mut prepared: Vec<(String, String, &BuildItem)> = items
         .iter()
         .map(|it| {
-            let (d, f) = make_toc_name(&it.rel_path, hash_names);
+            let (d, f) = make_toc_name(&it.rel_path, mode, &index);
             (d, f, it)
         })
         .collect();
     prepared.sort_by(|a, b| (&a.0, &a.1).cmp(&(&b.0, &b.1)));
 
-    let all_empty_dir = prepared.iter().all(|(d, _, _)| d.is_empty());
     let toc_columns = vec![
         ColSpec {
             name: "DirName",
-            storage: if all_empty_dir { 0x30 } else { 0x50 },
+            storage: 0x50,
             ctype: 10,
-            const_val: if all_empty_dir {
-                FieldVal::Str(String::new())
-            } else {
-                FieldVal::None
-            },
+            const_val: FieldVal::None,
         },
         ColSpec { name: "FileName", storage: 0x50, ctype: 10, const_val: FieldVal::None },
         ColSpec { name: "FileSize", storage: 0x50, ctype: 4, const_val: FieldVal::None },
@@ -374,7 +439,8 @@ where
     hdr_row.insert("ContentOffset", FieldVal::U64(content_offset));
     hdr_row.insert("ContentSize", FieldVal::U64(content_size));
     hdr_row.insert("TocOffset", FieldVal::U64(TOC_OFFSET));
-    hdr_row.insert("TocSize", FieldVal::U64(toc_utf.len() as u64));
+    // CriWare TocSize is the full TOC packet, including the 16-byte "TOC " header.
+    hdr_row.insert("TocSize", FieldVal::U64(toc_utf.len() as u64 + 16));
     hdr_row.insert("EnabledPackedSize", FieldVal::U64(total_data_size));
     hdr_row.insert("EnabledDataSize", FieldVal::U64(total_data_size));
     hdr_row.insert("Files", FieldVal::U32(prepared.len() as u32));
@@ -386,7 +452,10 @@ where
     hdr_row.insert("Sorted", FieldVal::U16(1));
     hdr_row.insert("EnableFileName", FieldVal::U16(1));
     hdr_row.insert("CpkMode", FieldVal::U32(1));
-    hdr_row.insert("Tvers", FieldVal::Str("eFootballCPKTool".to_string()));
+    hdr_row.insert(
+        "Tvers",
+        FieldVal::Str("CPKMC2.51.00, DLL0.00.00".to_string()),
+    );
     hdr_row.insert("Codec", FieldVal::U32(0));
     hdr_row.insert("DpkItoc", FieldVal::U32(0));
     hdr_row.insert("EnableTocCrc", FieldVal::U16(0));
@@ -434,7 +503,8 @@ where
             out_fh.write_all(&copy_buf[..n])?;
         }
         let rem = (out_fh.stream_position()? % ALIGN) as usize;
-        if rem != 0 {
+        let is_last = idx + 1 == total;
+        if rem != 0 && !is_last {
             out_fh.write_all(&zeros[..(ALIGN as usize - rem)])?;
         }
         let step = idx + 1;
